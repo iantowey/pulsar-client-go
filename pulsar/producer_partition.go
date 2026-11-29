@@ -659,6 +659,11 @@ func (p *partitionProducer) internalSend(sr *sendRequest) {
 			}
 		}
 
+		// flush as soon as the batch is full instead of waiting for the next message or the flush ticker
+		if p.batchBuilder.IsFull() {
+			p.internalFlushCurrentBatch()
+		}
+
 		if sr.flushImmediately {
 			p.internalFlushCurrentBatch()
 		}

@@ -947,6 +947,58 @@ func TestBatchMessageFlushing(t *testing.T) {
 	assert.Equal(t, 2, published, "expected to publish two messages")
 }
 
+func TestFlushOnFullBatch(t *testing.T) {
+	client, err := NewClient(ClientOptions{
+		URL: lookupURL,
+	})
+	assert.NoError(t, err)
+	defer client.Close()
+
+	const batchSize = 10
+	batchingDelay := 2 * time.Second
+	producer, err := client.CreateProducer(ProducerOptions{
+		Topic:                   newTopicName(),
+		BatchingMaxMessages:     batchSize,
+		BatchingMaxPublishDelay: batchingDelay,
+		CompressionType:         LZ4,
+	})
+	assert.NoError(t, err)
+	defer producer.Close()
+
+	// send exactly one full batch, the batch must be flushed without waiting for the publish delay
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	latencies := make([]time.Duration, 0, batchSize)
+	start := time.Now()
+	for i := 0; i < batchSize; i++ {
+		wg.Add(1)
+		producer.SendAsync(context.Background(), &ProducerMessage{
+			Payload: []byte(fmt.Sprintf("msg-%d", i)),
+		}, func(_ MessageID, _ *ProducerMessage, err error) {
+			defer wg.Done()
+			assert.NoError(t, err)
+			mu.Lock()
+			latencies = append(latencies, time.Since(start))
+			mu.Unlock()
+		})
+	}
+	wg.Wait()
+
+	assert.Len(t, latencies, batchSize)
+	for _, latency := range latencies {
+		assert.Less(t, latency, batchingDelay/2, "full batch should be flushed before the publish delay")
+	}
+
+	// the producer keeps working normally after the full batch was flushed
+	ctx, cancel := context.WithTimeout(context.Background(), 2*batchingDelay)
+	defer cancel()
+	ID, err := producer.Send(ctx, &ProducerMessage{
+		Payload: []byte("after-full-batch"),
+	})
+	assert.NoError(t, err)
+	assert.NotNil(t, ID)
+}
+
 // test for issue #367
 func TestBatchDelayMessage(t *testing.T) {
 	client, err := NewClient(ClientOptions{
