@@ -947,6 +947,166 @@ func TestBatchMessageFlushing(t *testing.T) {
 	assert.Equal(t, 2, published, "expected to publish two messages")
 }
 
+func TestFlushOnFullBatch(t *testing.T) {
+	// partitionProducer uses a real time.NewTicker and the test suite has no fake clock or manual
+	// ticker, so set BatchingMaxPublishDelay to 1 hour to guarantee the flush ticker cannot fire
+	// within the 10-second wait timeout. Without eager full-batch flushing, this test must fail.
+	const (
+		batchingDelay = time.Hour
+		waitTimeout   = 10 * time.Second
+	)
+
+	client, err := NewClient(ClientOptions{
+		URL: lookupURL,
+	})
+	require.NoError(t, err)
+	defer client.Close()
+
+	makeSizePayload := func(prefix string, totalLen int) []byte {
+		return []byte(prefix + strings.Repeat("x", totalLen-len(prefix)))
+	}
+
+	defaultMsgs := make([]*ProducerMessage, 10)
+	for i := range defaultMsgs {
+		defaultMsgs[i] = &ProducerMessage{
+			Payload: []byte(fmt.Sprintf("msg-%d", i)),
+		}
+	}
+
+	keys := []string{"key-a", "key-b", "key-c"}
+	keyBasedMsgs := make([]*ProducerMessage, 10)
+	for i := range keyBasedMsgs {
+		keyBasedMsgs[i] = &ProducerMessage{
+			Key:     keys[i%len(keys)],
+			Payload: []byte(fmt.Sprintf("key-msg-%d", i)),
+		}
+	}
+
+	// Each 250-byte payload adds ~259 bytes (4-byte size prefix + ~5-byte SingleMessageMetadata + payload),
+	// so message 1 (~259B < 512B) does not fill the batch, message 2 fits hasSpace (~259+250=509 <= 512),
+	// and after adding message 2 the batch buffer reaches ~518B >= 512B, triggering IsFull() by byte size.
+	byteThresholdMsgs := []*ProducerMessage{
+		{Payload: makeSizePayload("size-0-", 250)},
+		{Payload: makeSizePayload("size-1-", 250)},
+	}
+
+	testCases := []struct {
+		name    string
+		options ProducerOptions
+		msgs    []*ProducerMessage
+	}{
+		{
+			name: "default_max_messages",
+			options: ProducerOptions{
+				BatchingMaxMessages:     uint(len(defaultMsgs)),
+				BatchingMaxPublishDelay: batchingDelay,
+				CompressionType:         LZ4,
+			},
+			msgs: defaultMsgs,
+		},
+		{
+			name: "default_max_size",
+			options: ProducerOptions{
+				BatchingMaxMessages:     100,
+				BatchingMaxSize:         512,
+				BatchingMaxPublishDelay: batchingDelay,
+				CompressionType:         LZ4,
+			},
+			msgs: byteThresholdMsgs,
+		},
+		{
+			name: "key_based_mixed_keys",
+			options: ProducerOptions{
+				BatcherBuilderType:      KeyBasedBatchBuilder,
+				BatchingMaxMessages:     uint(len(keyBasedMsgs)),
+				BatchingMaxPublishDelay: batchingDelay,
+				CompressionType:         LZ4,
+			},
+			msgs: keyBasedMsgs,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			topic := newTopicName()
+
+			consumer, err := client.Subscribe(ConsumerOptions{
+				Topic:            topic,
+				SubscriptionName: "sub-" + tc.name,
+			})
+			require.NoError(t, err)
+			defer consumer.Close()
+
+			opts := tc.options
+			opts.Topic = topic
+			producer, err := client.CreateProducer(opts)
+			require.NoError(t, err)
+			defer producer.Close()
+
+			// Send exactly one full batch; callbacks must complete before waitTimeout without the ticker.
+			done := make(chan error, len(tc.msgs))
+			for _, msg := range tc.msgs {
+				producer.SendAsync(context.Background(), msg, func(_ MessageID, _ *ProducerMessage, err error) {
+					done <- err
+				})
+			}
+
+			timer := time.NewTimer(waitTimeout)
+			defer timer.Stop()
+			for i := 0; i < len(tc.msgs); i++ {
+				select {
+				case sendErr := <-done:
+					require.NoError(t, sendErr)
+				case <-timer.C:
+					require.FailNowf(t, "timed out waiting for full batch flush",
+						"received %d/%d callbacks within %s", i, len(tc.msgs), waitTimeout)
+				}
+			}
+
+			// Send a final synchronous message and verify delivery of all messages.
+			finalMsg := &ProducerMessage{
+				Key:     "key-final",
+				Payload: []byte("after-full-batch"),
+			}
+			sendCtx, sendCancel := context.WithTimeout(context.Background(), waitTimeout)
+			defer sendCancel()
+			finalID, err := producer.Send(sendCtx, finalMsg)
+			require.NoError(t, err)
+			require.NotNil(t, finalID)
+
+			expectedByPayload := make(map[string]string, len(tc.msgs)+1)
+			expectedPayloads := make([]string, 0, len(tc.msgs)+1)
+			for _, msg := range tc.msgs {
+				p := string(msg.Payload)
+				expectedPayloads = append(expectedPayloads, p)
+				expectedByPayload[p] = msg.Key
+			}
+			expectedPayloads = append(expectedPayloads, string(finalMsg.Payload))
+			expectedByPayload[string(finalMsg.Payload)] = finalMsg.Key
+
+			recvCtx, recvCancel := context.WithTimeout(context.Background(), waitTimeout)
+			defer recvCancel()
+			receivedPayloads := make([]string, 0, len(expectedPayloads))
+			sawFinalID := false
+			for i := 0; i < len(expectedPayloads); i++ {
+				msg, err := consumer.Receive(recvCtx)
+				require.NoError(t, err)
+				require.NoError(t, consumer.Ack(msg))
+
+				payload := string(msg.Payload())
+				receivedPayloads = append(receivedPayloads, payload)
+				assert.Equal(t, expectedByPayload[payload], msg.Key())
+				if string(msg.ID().Serialize()) == string(finalID.Serialize()) {
+					sawFinalID = true
+				}
+			}
+
+			assert.ElementsMatch(t, expectedPayloads, receivedPayloads)
+			assert.True(t, sawFinalID, "expected final synchronous message to be delivered")
+		})
+	}
+}
+
 // test for issue #367
 func TestBatchDelayMessage(t *testing.T) {
 	client, err := NewClient(ClientOptions{

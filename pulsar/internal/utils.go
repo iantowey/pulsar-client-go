@@ -77,11 +77,18 @@ func ParseRelativeTimeInSeconds(relativeTime string) (time.Duration, error) {
 	}
 }
 
+// MarshalToSizedBuffer serializes m into out, which must be sized to proto.Size(m).
+// It marshals directly into out's backing array to avoid an intermediate allocation and copy.
 func MarshalToSizedBuffer(m proto.Message, out []byte) error {
-	b, err := proto.Marshal(m)
+	b, err := proto.MarshalOptions{}.MarshalAppend(out[:0:len(out)], m)
 	if err != nil {
 		return err
 	}
-	copy(out, b[:len(out)])
+	if len(b) != len(out) {
+		return errors.Errorf("marshaled size %d does not match buffer size %d", len(b), len(out))
+	}
+	if len(out) > 0 && &b[0] != &out[0] {
+		copy(out, b)
+	}
 	return nil
 }

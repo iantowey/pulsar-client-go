@@ -18,9 +18,14 @@
 package internal
 
 import (
+	"encoding/binary"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+
+	pb "github.com/apache/pulsar-client-go/pulsar/internal/pulsar_proto"
 )
 
 func TestConvertStringMap(t *testing.T) {
@@ -228,4 +233,37 @@ var rawBatchMessage10 = []byte{
 var brokerEntryMeta = []byte{
 	0x0e, 0x02, 0x00, 0x00, 0x00, 0x09, 0x08, 0x96,
 	0xf9, 0xda, 0xbe, 0xf7, 0x2f, 0x10, 0x05,
+}
+
+func TestAddSingleMessageToBatchWireBytes(t *testing.T) {
+	smm := &pb.SingleMessageMetadata{
+		Properties: ConvertFromStringMap(map[string]string{
+			"key-1": "value-1",
+			"key-2": "value-2",
+		}),
+		PartitionKey: proto.String("partition-key"),
+		OrderingKey:  []byte("ordering-key"),
+		PayloadSize:  proto.Int32(7),
+		EventTime:    proto.Uint64(1700000000000),
+		SequenceId:   proto.Uint64(42),
+	}
+	payload := []byte("payload")
+
+	// reference bytes: [METADATA_SIZE][METADATA] [PAYLOAD] built with an allocating proto.Marshal
+	metadata, err := proto.Marshal(smm)
+	require.NoError(t, err)
+	expected := binary.BigEndian.AppendUint32(nil, uint32(len(metadata)))
+	expected = append(expected, metadata...)
+	expected = append(expected, payload...)
+
+	for _, initialSize := range []int{1, 4096} {
+		wb := NewBuffer(initialSize)
+		wb.Write([]byte("prefix"))
+		addSingleMessageToBatch(wb, smm, payload)
+		addSingleMessageToBatch(wb, smm, payload)
+
+		want := append([]byte("prefix"), expected...)
+		want = append(want, expected...)
+		assert.Equal(t, want, wb.ReadableSlice(), "initial buffer size %d", initialSize)
+	}
 }

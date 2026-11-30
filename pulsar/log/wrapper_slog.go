@@ -36,6 +36,13 @@ func (s *slogWrapper) Debug(args ...any) {
 	}
 }
 
+func (s *slogWrapper) debugEnabled() bool {
+	if s == nil || s.logger == nil {
+		return true
+	}
+	return s.logger.Handler().Enabled(context.Background(), slog.LevelDebug)
+}
+
 func (s *slogWrapper) Info(args ...any) {
 	if s.logger.Handler().Enabled(context.Background(), slog.LevelInfo) {
 		message := s.tryDetermineMessage(args...)

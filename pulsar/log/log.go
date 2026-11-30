@@ -37,6 +37,22 @@ func (l nopLogger) Infof(_ string, _ ...interface{})        {}
 func (l nopLogger) Warnf(_ string, _ ...interface{})        {}
 func (l nopLogger) Errorf(_ string, _ ...interface{})       {}
 
+// DebugEnabled reports whether l is a built-in logger known to have debug logging enabled.
+// Custom Logger implementations always return true so callers keep building debug arguments
+// and invoking Debug as before.
+func DebugEnabled(l Logger) bool {
+	switch v := l.(type) {
+	case nopLogger, *nopLogger:
+		return false
+	case *logrusWrapper:
+		return v.debugEnabled()
+	case *slogWrapper:
+		return v.debugEnabled()
+	default:
+		return true
+	}
+}
+
 type nopEntry struct{}
 
 func (e nopEntry) WithFields(_ Fields) Entry               { return nopEntry{} }

@@ -63,6 +63,21 @@ func (l *logrusWrapper) Debug(args ...interface{}) {
 	l.l.Debug(args...)
 }
 
+func (l *logrusWrapper) debugEnabled() bool {
+	if l == nil {
+		return true
+	}
+	switch fl := l.l.(type) {
+	case *logrus.Logger:
+		return fl.IsLevelEnabled(logrus.DebugLevel)
+	case *logrus.Entry:
+		if fl.Logger != nil {
+			return fl.Logger.IsLevelEnabled(logrus.DebugLevel)
+		}
+	}
+	return true
+}
+
 func (l *logrusWrapper) Info(args ...interface{}) {
 	l.l.Info(args...)
 }

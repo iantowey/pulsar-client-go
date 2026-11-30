@@ -635,7 +635,9 @@ func runCallback(cb func(MessageID, *ProducerMessage, error), id MessageID, msg 
 }
 
 func (p *partitionProducer) internalSend(sr *sendRequest) {
-	p.log.Debug("Received send request: ", *sr.msg)
+	if log.DebugEnabled(p.log) {
+		p.log.Debug("Received send request: ", *sr.msg)
+	}
 
 	if sr.sendAsBatch {
 		smm := p.genSingleMessageMetadataInBatch(sr.msg, int(sr.uncompressedSize))
@@ -659,7 +661,11 @@ func (p *partitionProducer) internalSend(sr *sendRequest) {
 			}
 		}
 
-		if sr.flushImmediately {
+		// Flush as soon as the batch is full instead of waiting for the next message or the flush ticker.
+		// Evaluate all fields of sr before flushing because internalFlushCurrentBatch can complete and
+		// return sr to sendRequestPool. Keeping the eager flush guarded by sr.sendAsBatch preserves the
+		// previous ordering for following non-batched sends (delayed or replication-overridden messages).
+		if sr.flushImmediately || (sr.sendAsBatch && p.batchBuilder.IsFull()) {
 			p.internalFlushCurrentBatch()
 		}
 		return
@@ -1274,13 +1280,15 @@ func (p *partitionProducer) updateMetaData(sr *sendRequest) {
 		sr.msg.ReplicationClusters = []string{"__local__"}
 	}
 
-	sr.mm = p.genMetadata(sr.msg, int(sr.uncompressedSize), deliverAt)
-
 	sr.sendAsBatch = !p.options.DisableBatching &&
 		sr.msg.ReplicationClusters == nil &&
 		deliverAt.UnixNano() < 0
 
+	// the message metadata is only used on the non-batched path; batched messages
+	// get a SingleMessageMetadata in internalSend and the batch builder owns the
+	// MessageMetadata of the whole batch
 	if !sr.sendAsBatch {
+		sr.mm = p.genMetadata(sr.msg, int(sr.uncompressedSize), deliverAt)
 		// update sequence id for metadata, make the size of msgMetadata more accurate
 		// batch sending will update sequence ID in the BatchBuilder
 		p.updateMetadataSeqID(sr.mm, sr.msg)
